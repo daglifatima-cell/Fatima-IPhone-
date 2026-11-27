@@ -104,9 +104,52 @@ async function cookie(domain, name) {
   return c?.value || "";
 }
 
-// Visite la page d'accueil (sans ouvrir d'onglet) pour que Vinted donne un jeton de session.
-async function refreshSession(domain) {
-  await fetch(`https://${domain}/`, { credentials: "include", cache: "no-store" }).catch(() => {});
+// Le jeton Vinted est un JWT : on lit sa date d'expiration pour le renouveler avant qu'il soit refusé.
+function tokenExpired(token) {
+  try {
+    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return !payload.exp || payload.exp * 1000 < Date.now() + 60_000;
+  } catch {
+    return false; // format inconnu : on laisse Vinted décider
+  }
+}
+
+function readSetCookies(headers) {
+  const out = {};
+  for (const h of headers || []) {
+    if (h.name.toLowerCase() !== "set-cookie") continue;
+    for (const line of String(h.value).split("\n")) {
+      const m = line.match(/^\s*([^=;\s]+)=([^;]*)/);
+      if (m) out[m[1]] = m[2];
+    }
+  }
+  return out;
+}
+
+// Session anonyme propre à l'extension : on charge la page d'accueil SANS tes cookies
+// et on récupère le jeton que Vinted renvoie. Ta connexion Vinted dans Chrome n'est pas touchée.
+async function newAnonymousSession(domain) {
+  let captured = {};
+  const listener = (details) => Object.assign(captured, readSetCookies(details.responseHeaders));
+  const filter = { urls: [`https://${domain}/*`] };
+  chrome.webRequest.onHeadersReceived.addListener(listener, filter, ["responseHeaders", "extraHeaders"]);
+  try {
+    await fetch(`https://${domain}/`, { credentials: "omit", cache: "no-store" });
+  } catch (e) {
+    console.warn("Session Vinted", e);
+  } finally {
+    chrome.webRequest.onHeadersReceived.removeListener(listener);
+  }
+  const session = { token: captured.access_token_web || "", anonId: captured.anon_id || "", at: Date.now() };
+  await chrome.storage.local.set({ [`session:${domain}`]: session });
+  return session;
+}
+
+async function anonymousSession(domain, { renew = false } = {}) {
+  const key = `session:${domain}`;
+  const { [key]: saved } = await chrome.storage.local.get(key);
+  if (!renew && saved?.token && !tokenExpired(saved.token)) return saved;
+  return newAnonymousSession(domain);
 }
 
 // Vinted vérifie que la requête vient de son site : on règle Origin/Referer pour les requêtes de l'extension.
@@ -130,27 +173,42 @@ async function ensureHeaderRule(domain) {
   await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [1], addRules: [rule] }).catch((e) => console.warn(e));
 }
 
-async function callCatalogue(domain, params) {
-  const token = await cookie(domain, "access_token_web");
-  const anonId = await cookie(domain, "anon_id");
+function callCatalogue(domain, params, { token, anonId, withCookies }) {
   const headers = { Accept: "application/json, text/plain, */*", "Accept-Language": "fr-FR,fr;q=0.9" };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (anonId) headers["X-Anon-Id"] = anonId;
-  return fetch(`https://${apiHost(domain)}/svc-catalogue/items?${params}`, { credentials: "include", headers });
+  return fetch(`https://${apiHost(domain)}/svc-catalogue/items?${params}`, {
+    credentials: withCookies ? "include" : "omit",
+    headers,
+  });
 }
+
+const refused = (res) => res.status === 401 || res.status === 403;
 
 export async function fetchItems(domain, s) {
   await ensureHeaderRule(domain);
   const params = buildParams(domain, s);
-  if (!(await cookie(domain, "access_token_web"))) await refreshSession(domain);
-  let res = await callCatalogue(domain, params);
-  if (res.status === 401 || res.status === 403) {
-    await refreshSession(domain);
-    res = await callCatalogue(domain, params);
+
+  // 1. Session anonyme de l'extension (renouvelée automatiquement quand elle expire).
+  let session = await anonymousSession(domain);
+  let res = await callCatalogue(domain, params, session);
+  if (refused(res)) {
+    session = await anonymousSession(domain, { renew: true });
+    if (session.token) res = await callCatalogue(domain, params, session);
   }
+  // 2. Sinon, la session de ton navigateur (si tu es connectée à Vinted et que son jeton est encore valide).
+  if (refused(res)) {
+    const token = await cookie(domain, "access_token_web");
+    if (token && !tokenExpired(token)) {
+      res = await callCatalogue(domain, params, { token, anonId: await cookie(domain, "anon_id"), withCookies: true });
+    }
+  }
+
   if (res.status === 429) throw new Error("Vinted limite les requêtes (429) : augmente l'intervalle dans les réglages.");
-  if (res.status === 401 || res.status === 403)
-    throw new Error(`Vinted refuse l'accès (${res.status}). Ouvre ${domain} dans un onglet, puis clique sur ↻ Vérifier.`);
+  if (refused(res))
+    throw new Error(
+      `Vinted refuse l'accès (${res.status})${session.token ? "" : " : aucun jeton reçu"}. Ouvre ${domain} dans un onglet, puis clique sur ↻ Vérifier.`,
+    );
   if (!res.ok) {
     const detail = (await res.text().catch(() => "")).slice(0, 120);
     throw new Error(`Vinted a répondu ${res.status}${detail ? ` : ${detail}` : ""}`);
